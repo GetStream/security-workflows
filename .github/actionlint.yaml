@@ -1,0 +1,4 @@
+# actionlint configuration (tests.yml runs actionlint on every workflow here).
+self-hosted-runner:
+  labels:
+    - chat-amd64-2404 # self-hosted runners (runner group stream-chat), used by security-scan-pr.yml

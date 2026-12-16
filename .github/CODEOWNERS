@@ -1,0 +1,2 @@
+# Every workflow here runs on pull requests in all GetStream repositories: changes need Security review.
+* @GetStream/security

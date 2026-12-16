@@ -1,0 +1,158 @@
+# Pull-request security check — ISMS-225 (phase 2 of the org SDLC security scan, ISMS-222).
+#
+# Runs as an organisation ruleset workflow ("Require workflows to pass before merging"), so target repositories
+# need no file of their own, and a repository created tomorrow is covered from its first pull request. The
+# ruleset (GetStream/.github: rulesets/isms-225-pr-security-scan.json) targets every repository, in Evaluate
+# mode, which never blocks a merge and records pass/fail in Org settings → Rules → Insights.
+# This file lives in a public repository because GitHub only requires a workflow on repositories that are no more
+# visible than the one holding it. On public repositories both jobs are skipped by the `if:` below and the check
+# passes: they have CodeQL and GitHub secret scanning with push protection instead.
+#
+# It reports only what the pull request itself introduces, measured on the commit GitHub checks out for the PR
+# (refs/pull/N/merge, or the merge-group commit), whose first parent is the target branch:
+# - Semgrep, diff-aware against that first parent (--baseline-commit HEAD^1): fails on new ERROR findings.
+# - Gitleaks over the net change of that commit against its first parent: fails on any new secret.
+# Both need only the commit and its parents (fetch-depth 2), so the cost does not grow with repository history
+# (the largest repository is 1.8 GB). Limit: a secret added and removed again inside the same PR is not in the
+# net change; the weekly full-history scan finds it once it is on the default branch (merge commits keep the PR's
+# commits).
+# Existing findings are the push/weekly scan's job (security-scan.yml → DefectDojo); nothing here is uploaded,
+# so this workflow needs no OIDC role and no secrets. Findings go to the job summary (secrets redacted).
+#
+# Ruleset workflows only run on pull_request and merge_group with their default activity types; GitHub ignores
+# any filters set here. Third-party images are pinned to the same digests as security-scan.yml.
+name: Security scan (PR)
+
+on:
+  pull_request:
+  merge_group:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: security-scan-pr-${{ github.repository }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  semgrep:
+    name: New code findings (Semgrep, diff-aware)
+    # Skipped on public repositories: the stream-chat runner group does not accept them (see the header).
+    if: github.event.repository.visibility != 'public'
+    runs-on: chat-amd64-2404
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+          fetch-depth: 2 # the PR merge commit and its parents; HEAD^1 is the target branch
+      - name: Semgrep scan of the changes in this pull request
+        env:
+          SEMGREP_CONFIG: p/security-audit p/owasp-top-ten p/golang p/python p/typescript p/javascript p/kotlin p/swift
+        run: |
+          base=$(git rev-parse --verify HEAD^1) || { echo '::error::HEAD has no first parent in the clone'; exit 1; }
+          read -r -a rules <<< "$SEMGREP_CONFIG"
+          config=()
+          for rule in "${rules[@]}"; do config+=(--config "$rule"); done
+          # The report goes outside the checkout: the baseline comparison needs a clean working tree.
+          out="$RUNNER_TEMP/semgrep"; rm -rf -- "$out"; mkdir -p "$out"
+          # The container runs git on a checkout owned by the runner user: mark it safe for this run only.
+          docker run --rm -v "$PWD:/src" -v "$out:/out" -w /src \
+            -e GIT_CONFIG_COUNT=1 -e GIT_CONFIG_KEY_0=safe.directory -e GIT_CONFIG_VALUE_0=/src \
+            semgrep/semgrep@sha256:32e459968daabe7ab86968184a29109b9564aa00392401156f9788452b42786b \
+            semgrep scan "${config[@]}" --baseline-commit "$base" --metrics=off --json --output /out/semgrep.json # 1.178.0
+          jq -e '(.results | type == "array") and (.errors | type == "array") and ([.errors[] | select(.level == "error")] | length == 0)' "$out/semgrep.json"
+      - name: Report and gate on new ERROR findings
+        run: |
+          report="$RUNNER_TEMP/semgrep/semgrep.json"
+          new=$(jq '.results | length' "$report")
+          errors=$(jq '[.results[] | select(.extra.severity == "ERROR")] | length' "$report")
+          {
+            echo "## Semgrep: findings introduced by this pull request"
+            echo
+            echo "New findings: $new (ERROR: $errors). Only ERROR fails this check."
+            if [ "$new" -gt 0 ]; then
+              echo
+              echo "| Severity | Rule | Location |"
+              echo "| --- | --- | --- |"
+              jq -r '.results[] | "| \(.extra.severity) | \(.check_id) | `\(.path):\(.start.line)` |"' "$report" | head -n 200
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+          test "$errors" -eq 0
+
+  gitleaks:
+    name: New secrets (Gitleaks, PR net change)
+    # Skipped (not queued) on public repositories: see the header.
+    if: github.event.repository.visibility != 'public'
+    runs-on: chat-amd64-2404
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+          fetch-depth: 2 # the PR merge commit and its parents; HEAD^1 is the target branch
+      - name: Gitleaks over the net change of this pull request
+        run: |
+          git rev-parse --verify -q HEAD^1 >/dev/null || { echo '::error::HEAD has no first parent in the clone'; exit 1; }
+          # Organisation baseline: keep identical to the copy in security-scan.yml (a test enforces it).
+          if [ -f .gitleaks.toml ]; then extend='path = "/repo/.gitleaks.toml"'; else extend='useDefault = true'; fi
+          cat > .org.gitleaks.toml <<TOML
+          title = "GetStream organisation baseline (security-scan.yml)"
+
+          [extend]
+          $extend
+
+          [[allowlists]]
+          description = "Private keys inside certificate and key files (test and example certificates); other rules still apply to these files"
+          targetRules = ["private-key"]
+          paths = ['''\.(pem|crt|cer|key|p12|pfx)$''']
+
+          [[allowlists]]
+          description = "Checksums in dependency lock files: only a secret that is itself a hash; a token in a lock file (e.g. a registry URL) is still reported"
+          condition = "AND"
+          paths = ['''(^|/)(Podfile\.lock|Gemfile\.lock|yarn\.lock|package-lock\.json|pnpm-lock\.yaml|Cargo\.lock|poetry\.lock|go\.sum)$''']
+          regexTarget = "secret"
+          regexes = ['''^(?:[0-9a-f]{40}|[0-9a-f]{64}|[0-9a-f]{128})$''', '''^(?:sha(?:1|256|384|512)[-=:]|h1:)[A-Za-z0-9+/]+={0,2}$''']
+
+          [[allowlists]]
+          description = "Container image digests"
+          regexTarget = "line"
+          regexes = ['''sha256:[0-9a-f]{64}''']
+
+          [[allowlists]]
+          description = "Obvious placeholders"
+          regexTarget = "match"
+          regexes = ['''(?i)(your[_-]?(api[_-]?)?(key|secret|token)|x{4,}|placeholder|changeme|replace[_-]?me|<[a-z_ -]+>)''']
+          TOML
+          rm -f -- gitleaks.json gitleaks.log
+          docker run --rm -v "$PWD:/repo" -w /repo \
+            -e GIT_CONFIG_COUNT=1 -e GIT_CONFIG_KEY_0=safe.directory -e GIT_CONFIG_VALUE_0=/repo \
+            ghcr.io/gitleaks/gitleaks@sha256:c00b6bd0aeb3071cbcb79009cb16a60dd9e0a7c60e2be9ab65d25e6bc8abbb7f \
+            detect --source /repo --redact --exit-code 0 \
+            --report-format json --report-path /repo/gitleaks.json \
+            --config /repo/.org.gitleaks.toml "--log-opts=--diff-merges=first-parent -1 HEAD" 2>&1 | tee gitleaks.log # v8.30.1
+          rm -f -- .org.gitleaks.toml
+          if grep -q '\[git\] fatal' gitleaks.log; then
+            echo '::error::git log failed inside gitleaks; the report would be empty'; exit 1
+          fi
+          jq -e 'type == "array"' gitleaks.json
+      - name: Report and gate on new secrets
+        run: |
+          found=$(jq length gitleaks.json)
+          {
+            echo "## Gitleaks: secrets introduced by this pull request"
+            echo
+            echo "Potential secrets: $found. Any finding fails this check. Values are redacted; rotate a real secret even after removing it from the branch."
+            if [ "$found" -gt 0 ]; then
+              echo
+              echo "| Rule | Location | Commit |"
+              echo "| --- | --- | --- |"
+              jq -r '.[] | "| \(.RuleID) | `\(.File):\(.StartLine)` | \(.Commit[0:12]) |"' gitleaks.json | head -n 200
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+          test "$found" -eq 0
+      # No artifact upload: the report contains the matched strings.
